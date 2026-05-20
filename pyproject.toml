@@ -1,0 +1,25 @@
+[project]
+name = "spinalhdl_enhance"
+version = "0.1.0"
+description = "spinalhdl_enhance using crewAI"
+authors = [{ name = "Your Name", email = "you@example.com" }]
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "crewai[litellm,tools]==1.10.1",
+]
+
+[project.scripts]
+spinalhdl_enhance = "spinalhdl_enhance.main:run"
+run_crew = "spinalhdl_enhance.main:run"
+train = "spinalhdl_enhance.main:train"
+replay = "spinalhdl_enhance.main:replay"
+test = "spinalhdl_enhance.main:test"
+run_with_trigger = "spinalhdl_enhance.main:run_with_trigger"
+spinalhdl_enhance_web = "spinalhdl_enhance.web.server:run"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.crewai]
+type = "crew"

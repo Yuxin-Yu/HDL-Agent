@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title id="pageTitle">HDLAgent Session Console</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23090a0d'/%3E%3Cpath d='M18 22h28v6H18zm0 14h20v6H18z' fill='%237cb2ff'/%3E%3Ccircle cx='46' cy='39' r='7' fill='%2338d996'/%3E%3C/svg%3E" />
+        <link rel="stylesheet" href="/static/index.css" />
+  </head>
+  <body>
+    <div class="topbar">
+      <div class="chip brand">
+        <div class="brandTitle">
+          <strong id="brandTitle">HDLAgent Session Console</strong>
+          <span id="brandSubtitle" class="muted">Calm execution cockpit for prompts, assists, and verification-aware runs</span>
+        </div>
+        <div class="chip" style="padding:8px 10px;">
+          <span id="runStateLight" class="statusLight state-idle"></span>
+          <span id="runStateTop" class="mono">idle</span>
+        </div>
+      </div>
+
+      <div class="chip commandBar">
+        <div class="commandInput">
+          <span id="promptLabel" class="muted mono">PROMPT</span>
+          <input id="promptInput" type="text" placeholder="请输入 prompt..." />
+          <button id="uploadBtn" class="tinyBtn" type="button" title="Upload PDF/image spec to extract prompt text">Upload</button>
+          <input id="fileInput" type="file" accept=".pdf,.png,.jpg,.jpeg,.bmp,.webp,.gif,.tiff,.jp2" hidden />
+        </div>
+
+        <div class="commandMeta">
+          <label class="inlineControl">
+            <span id="hdlLabel" class="muted mono">HDL</span>
+            <select id="hdlTarget">
+              <option value="spinalhdl">spinalhdl</option>
+              <option value="verilog">verilog</option>
+              <option value="chisel">chisel</option>
+            </select>
+          </label>
+
+          <label class="inlineControl">
+            <span id="iterLabel" class="muted mono">ITER</span>
+            <select id="maxIter">
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3" selected>3</option>
+              <option value="4">4</option>
+              <option value="5">5</option>
+            </select>
+          </label>
+
+          <div class="inlineControl">
+            <span id="sessionLabel" class="muted mono">SESSION</span>
+            <span id="sessionId" class="mono">-</span>
+          </div>
+        </div>
+
+        <div class="commandPrimary">
+          <button id="runBtn" class="btn primary">Run</button>
+          <button id="stopBtn" class="btn warn" disabled>Stop</button>
+        </div>
+      </div>
+
+      <div class="chip utilityBar">
+        <div class="workspaceLeadCopy">
+          <span id="workspaceLabel" class="muted mono">WORKSPACE</span>
+          <span id="workspaceSubtitle" class="muted">Graph + status stay foreground; deeper tools move into the dock below.</span>
+        </div>
+        <div class="utilityActions">
+          <div id="demoScenarioBar" class="demoScenarioBar" aria-label="Demo scenarios"></div>
+          <button id="themeBtn" class="btn">Theme: Dark</button>
+          <button id="resetLayoutBtn" class="btn">Reset Layout</button>
+          <button id="settingsBtn" class="btn">Settings</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="workspaceLead">
+      <div class="workspaceLeadCopy">
+        <strong id="primaryWorkspaceTitle">Primary workspace</strong>
+        <span id="primaryWorkspaceSubtitle" class="muted">Keep the home cockpit simple: graph, live status, active assist, and immediate run control.</span>
+      </div>
+      <div class="workspaceModeSummaryRail">
+        <div id="workspaceModeChip" class="modeChip" data-tone="code">Code Assist</div>
+        <div id="workspaceModeRail" class="workspaceModeRail"></div>
+      </div>
+    </div>
+
+    <div class="layout">
+      <section class="card graphCard">
+        <div class="cardHeader">
+          <div>
+            <div id="graphTitle" class="title">Agent Graph</div>
+            <div id="graphSubtitle" class="subTitle">Current stage highlight + verification branch visibility</div>
+          </div>
+          <div class="graphHeaderControls">
+            <div id="stepText" class="mono muted">Idle</div>
+            <div class="graphControlRow">
+              <span id="graphPanHint" class="graphHint">Wheel to zoom · drag to pan</span>
+              <div class="graphZoomControls" role="group" aria-label="Agent graph view controls">
+                <button id="graphZoomOutBtn" type="button" class="tinyBtn" aria-label="Zoom out">−</button>
+                <span id="graphZoomLevel" class="graphZoomLevel">100%</span>
+                <button id="graphZoomInBtn" type="button" class="tinyBtn" aria-label="Zoom in">+</button>
+                <button id="graphResetViewBtn" type="button" class="tinyBtn">Fit</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="pane" id="diagramWrap">
+          <svg id="diagramSvg" viewBox="0 0 1100 520" preserveAspectRatio="xMidYMid meet"></svg>
+        </div>
+      </section>
+
+      <div class="rightCol">
+        <section id="ragMCPCard" class="card ragMCPCard" hidden>
+          <div class="cardHeader">
+            <div>
+              <div class="title" id="ragMCPCardTitle">RAG MCP Connection</div>
+              <div class="subTitle" id="ragMCPCardSubtitle">Library: -</div>
+            </div>
+            <div class="ragMCPStatusLight" id="ragMCPStatusLight"></div>
+          </div>
+          <div class="pane" style="padding:0 16px 12px;">
+            <div class="ragMCPCardBody">
+              <div class="ragMCPStatusRow">
+                <span id="ragMCPProtocolLabel" class="muted mono">Protocol</span>
+                <strong id="ragMCPProtocol">-</strong>
+              </div>
+              <div class="ragMCPStatusRow">
+                <span id="ragMCPEndpointLabel" class="muted mono">Endpoint</span>
+                <strong id="ragMCPEndpoint" class="mono">-</strong>
+              </div>
+              <div class="ragMCPStatusRow">
+                <span id="ragMCPMessageLabel" class="muted mono">Message</span>
+                <strong id="ragMCPMessage">-</strong>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="card statusCard">
+        <div class="cardHeader">
+          <div>
+            <div id="runStatusTitle" class="title">Run Status</div>
+            <div id="runStatusSubtitle" class="subTitle">Live session + active assist orientation</div>
+          </div>
+          <div class="statusHeaderControls">
+            <div id="statusPanelToggle" class="statusPanelToggle" role="tablist" aria-label="Status panel mode">
+              <button type="button" class="statusPanelToggleBtn active" data-status-panel="status">Run Status</button>
+              <button type="button" class="statusPanelToggleBtn" data-status-panel="editor">Code Editor</button>
+            </div>
+            <div id="runState" class="mono muted">idle</div>
+          </div>
+        </div>
+        <div class="pane statusPane">
+          <section id="statusModePanel" class="statusModePanel active">
+            <div class="statusModeScroll">
+              <div class="assistOverview">
+                <div class="assistOverviewHead">
+                  <div>
+                    <div id="activeAssistLabel" class="muted mono">ACTIVE ASSIST</div>
+                    <div id="workspaceModeTitle" class="assistHeadline">Code Assist</div>
+                  </div>
+                  <div id="workspaceModeState" class="pill">idle</div>
+                </div>
+                <div id="workspaceModeSummary" class="assistSummary">Generation workspace is active. Start from the prompt, watch the run state, then drop into the dock for deeper iteration.</div>
+                <div id="modeOverviewGrid" class="modeOverviewGrid"></div>
+                <div id="workspaceNextAction" class="nextActionCard"></div>
+                <div id="runFeedbackCard" class="runFeedbackCard"></div>
+                <div id="demoProgressRail" class="demoProgressRail"></div>
+                <div id="evidenceSummary" class="evidenceSummary"></div>
+                <div id="workspaceModeNav" class="modeNav heroModeNav"></div>
+              </div>
+              <div id="statusPills" class="pillRow"></div>
+              <div id="workflowBlock" class="infoBlock"></div>
+              <table id="statusTable" class="keyValue"></table>
+            </div>
+          </section>
+          <section id="editorModePanel" class="statusModePanel editorModePanel" aria-hidden="true">
+            <div id="editorRunSummary" class="editorRunSummary"></div>
+            <div id="editorConflictBanner" class="editorConflictBanner" hidden></div>
+            <div class="editorToolbar">
+              <div id="editorTabStrip" class="editorTabStrip"></div>
+              <div class="editorActions">
+                <button id="editorSaveBtn" type="button" class="tinyBtn">Save</button>
+                <button id="editorReloadBtn" type="button" class="tinyBtn">Reload</button>
+                <button id="editorFindBtn" type="button" class="tinyBtn">Find</button>
+                <button id="editorReplaceBtn" type="button" class="tinyBtn">Replace</button>
+                <button id="editorUndoBtn" type="button" class="tinyBtn">Undo</button>
+                <button id="editorRedoBtn" type="button" class="tinyBtn">Redo</button>
+              </div>
+            </div>
+            <div id="editorSearchBar" class="editorSearchBar" hidden>
+              <input id="editorSearchInput" type="text" placeholder="Find" />
+              <input id="editorReplaceInput" type="text" placeholder="Replace" />
+              <button id="editorFindNextBtn" type="button" class="tinyBtn">Next</button>
+              <button id="editorReplaceOneBtn" type="button" class="tinyBtn">Replace</button>
+              <button id="editorReplaceAllBtn" type="button" class="tinyBtn">Replace All</button>
+              <button id="editorSearchCloseBtn" type="button" class="tinyBtn">Close</button>
+            </div>
+            <div id="editorMetaBar" class="editorMetaBar">
+              <div id="editorFileMeta" class="editorFileMeta">No file</div>
+              <div id="editorDirtyState" class="editorDirtyState">No changes</div>
+            </div>
+            <div id="editorEmptyState" class="editorEmptyState">Select a text file from the workspace to open it here.</div>
+            <div id="editorWorkbench" class="editorWorkbench" hidden>
+              <div class="editorSurface">
+                <pre id="editorHighlight" class="editorHighlight" aria-hidden="true"></pre>
+                <textarea id="editorTextarea" class="editorTextarea" spellcheck="false" wrap="off"></textarea>
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+      </div>
+
+      <div id="gutterCol" class="gutter gutter-col" data-resize="col" title="Drag to resize columns"></div>
+      <div id="gutterRowTop" class="gutter gutter-row gutter-row-top" data-resize="row-top" title="Drag to resize workspace height"></div>
+
+      <section class="card dockCard">
+        <div class="cardHeader dockHeader">
+          <div>
+            <div id="dockTitle" class="title">Workspace Dock</div>
+            <div id="dockSubtitle" class="subTitle">Lower-frequency detail surfaces stay one click away.</div>
+          </div>
+          <div class="cardHeaderMeta">
+            <div id="secondaryTabs" class="dockTabs">
+              <button type="button" class="dockTab active" data-dock-view="assist">Assist Console</button>
+              <button type="button" class="dockTab" data-dock-view="timeline">Timeline</button>
+              <button type="button" class="dockTab" data-dock-view="artifacts">Artifacts</button>
+              <button type="button" class="dockTab" data-dock-view="logs">Logs</button>
+              <button type="button" class="dockTab" data-dock-view="ragmcp">RAG MCP</button>
+            </div>
+            <button id="followLogBtn" class="tinyBtn" hidden>FOLLOW ON</button>
+            <button id="openWaveformBtn" class="tinyBtn" hidden type="button" title="Open VCD waveform in GTKWave">Waveform</button>
+          </div>
+        </div>
+        <div class="pane dockPane">
+          <section id="dockAssistPanel" class="dockPanel active" data-dock-panel="assist">
+            <div class="dockScroll">
+              <div class="dockStack">
+                <section class="phaseConsole">
+                  <div class="phaseIntro">
+                    <div>
+                      <div id="phaseIntroLabel" class="muted mono">PHASE 1-3</div>
+                      <div class="phaseCopy">Code / Lint / Property 现在以 mode-first workspace 组织。当前模式与共享 workflow context 会一起持久化，Lint / Property 默认继承上一步产物。</div>
+                    </div>
+                    <div class="miniActions">
+                      <button id="phaseSyncBtn" class="tinyBtn">USE SESSION</button>
+                      <button id="phaseClearBtn" class="tinyBtn">CLEAR</button>
+                    </div>
+                  </div>
+                  <div class="modeWorkspaceShell">
+                    <div class="modeWorkflowBar">
+                      <div id="phaseWorkflowBreadcrumb" class="workflowBreadcrumb"></div>
+                      <div id="phaseCurrentModeBadge" class="modeBadge">Mode · Code Assist</div>
+                    </div>
+                    <div id="phaseModeNav" class="modeNav"></div>
+                  </div>
+                  <div id="phaseContextPills" class="pillRow"></div>
+                  <div class="fieldGrid">
+                    <label class="fieldGroup wide">
+                      <span id="outputDirLabel" class="muted mono">OUTPUT DIR</span>
+                      <input id="phaseOutputDir" type="text" placeholder="优先跟随当前 session 的 run_dir，也可手动指定" />
+                    </label>
+                    <label class="fieldGroup">
+                      <span id="topModuleLabel" class="muted mono">TOP MODULE</span>
+                      <input id="phaseTopModule" type="text" placeholder="可选" />
+                    </label>
+                    <label class="fieldGroup">
+                      <span id="verilogPathLabel" class="muted mono">VERILOG PATH</span>
+                      <input id="phaseVerilogPath" type="text" placeholder="留空时自动从 output_dir 解析 final.v / final_fixed.v" />
+                    </label>
+                    <label class="fieldGroup wide">
+                      <span id="propertySetPathLabel" class="muted mono">PROPERTY SET PATH</span>
+                      <input id="phasePropertySetPath" type="text" placeholder="留空时使用 output_dir/property/property_set.json" />
+                    </label>
+                  </div>
+                  <div id="phaseSummaryGrid" class="phaseGrid"></div>
+                </section>
+              </div>
+            </div>
+          </section>
+
+          <section id="dockTimelinePanel" class="dockPanel" data-dock-panel="timeline">
+            <div class="dockScroll">
+              <div class="sectionHead">
+                <div>
+                  <div id="timelineTitle" class="sectionTitle">Turn Timeline</div>
+                  <div id="timelineSubtitle" class="sectionMeta">run_session.json with prompt snapshots and per-turn artifacts.</div>
+                </div>
+                <div id="turnCount" class="mono muted">0 turns</div>
+              </div>
+              <div id="timelineBox" class="turnList"></div>
+            </div>
+          </section>
+
+          <section id="dockArtifactsPanel" class="dockPanel" data-dock-panel="artifacts">
+            <div class="dockScroll">
+              <div class="dockStack">
+                <section class="phaseConsole">
+                  <div class="sectionHead">
+                    <div>
+                      <div id="artifactsTitle" class="sectionTitle">Artifacts</div>
+                      <div id="artifactsSubtitle" class="sectionMeta">Open reports, final HDL, Verilog, testbench, manifests, and phase outputs.</div>
+                    </div>
+                    <div id="artifactMeta" class="mono muted">-</div>
+                  </div>
+                  <div id="artifactMetaBox"></div>
+                  <div id="artifactBox" class="artifactGrid"></div>
+                </section>
+              </div>
+            </div>
+          </section>
+
+          <section id="dockLogsPanel" class="dockPanel" data-dock-panel="logs">
+            <div class="dockScroll">
+              <div id="logBox"></div>
+            </div>
+          </section>
+
+          <section id="dockRAGMCPPanel" class="dockPanel" data-dock-panel="ragmcp">
+            <div class="dockScroll">
+              <div id="ragMCPLogBox">
+                <div class="emptyState" id="ragMCPEmpty">No RAG MCP retrievals yet. Run a prompt or use Test Connection to see results.</div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+    </div>
+
+    <div id="drawer" class="drawer" aria-hidden="true">
+      <div class="drawerHeader">
+        <div>
+          <div id="settingsTitle" class="title">Settings (.env)</div>
+          <div id="settingsSubtitle" class="subTitle"><strong>Apply</strong> 仅更新当前进程环境变量；<strong>Save</strong> 同时写入 <span class="mono">.env</span> 文件持久化。</div>
+        </div>
+        <div class="settingsActions" style="display:flex; gap:10px;">
+          <label class="inlineControl langControl">
+            <span id="languageLabel" class="muted mono">LANG</span>
+            <select id="languageSelect">
+              <option value="en">English</option>
+              <option value="zh">中文</option>
+            </select>
+          </label>
+          <button id="cancelEnvBtn" class="btn">Cancel</button>
+          <button id="applyEnvBtn" class="btn">Apply</button>
+          <button id="saveEnvBtn" class="btn primary">Save</button>
+        </div>
+      </div>
+      <div class="ragMCPSettingsSection">
+        <div class="ragMCPToggleRow">
+          <div>
+            <div id="ragMCPToggleLabel" class="muted mono">Enable RAG MCP</div>
+            <div id="ragMCPToggleDesc" class="muted" style="font-size:11px;">Enable or disable the RAG MCP retrieval service.</div>
+          </div>
+          <label class="switch">
+            <input id="ragMCPToggle" type="checkbox" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="ragMCPTestRow">
+          <button id="ragMCPTestBtn" class="btn" style="flex:1;">Test Connection</button>
+          <span id="ragMCPTestResult" class="muted mono" style="font-size:11px; margin-left:10px;"></span>
+        </div>
+        <div class="separator"></div>
+      </div>
+      <div class="drawerBody" id="envBody">
+        <div class="muted">Loading...</div>
+      </div>
+    </div>
+
+    <div id="previewBackdrop" class="previewBackdrop" aria-hidden="true"></div>
+    <div id="previewDrawer" class="previewDrawer" aria-hidden="true">
+      <div class="previewHeader">
+        <div class="meta">
+          <div id="previewTitle" class="title">File Preview</div>
+          <div id="previewPath" class="previewPath">-</div>
+          <div id="previewFacts" class="previewFacts">-</div>
+        </div>
+        <div class="previewActions">
+          <a id="previewOpenTabBtn" class="btn" href="#" target="_blank" rel="noreferrer">Open Tab</a>
+          <button id="closePreviewBtn" class="btn">Close</button>
+        </div>
+      </div>
+      <div id="previewBody" class="previewBody">
+        <div id="previewEmptyText" class="previewEmpty">Select a prompt or artifact to preview it here.</div>
+      </div>
+    </div>
+
+    <script defer src="/static/index.js"></script>
+  </body>
+</html>

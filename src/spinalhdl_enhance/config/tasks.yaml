@@ -1,0 +1,37 @@
+parse_prompt_task:
+  description: >
+    Parse the user requirement below and extract concise topic keywords for target-HDL retrieval.
+    Target HDL is selected by runtime config (`HDL_TARGET`).
+    User requirement: {prompt}
+    Return JSON with one key `topics` as a list of 3-6 keywords.
+  expected_output: >
+    JSON object with key `topics`, for example:
+    {"topics": ["counter", "asynchronous reset", "register"]}
+  agent: prompt_parser
+
+generate_spinalhdl_task:
+  description: >
+    Generate compilable HDL source code for this requirement: {prompt}
+    Target HDL may be SpinalHDL, Verilog, or Chisel according to runtime config.
+    Wrap final code with [BEGIN] and [DONE].
+    If previous feedback exists, apply fixes:
+    {error_feedback}
+  expected_output: >
+    HDL source code only, wrapped with [BEGIN] and [DONE].
+  agent: code_generator
+
+generate_testbench_task:
+  description: >
+    Create a Verilog testbench for the generated RTL and include pass/fail checks.
+    Requirement summary: {prompt}
+  expected_output: >
+    Verilog testbench source code.
+  agent: testbench_generator
+
+verify_verilog_task:
+  description: >
+    Review the verification logs and determine whether simulation passes.
+    Requirement summary: {prompt}
+  expected_output: >
+    A concise verification report with PASS or FAIL and root-cause notes.
+  agent: verification_agent
