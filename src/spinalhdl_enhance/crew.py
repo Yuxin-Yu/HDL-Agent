@@ -14,11 +14,12 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, List
 
-from crewai import Agent, Crew, Process, Task
+from crewai import Agent, Crew, LLM, Process, Task
 from crewai.agents.agent_builder.base_agent import BaseAgent
 from crewai.project import CrewBase, after_kickoff, agent, before_kickoff, crew, task
 
 from spinalhdl_enhance.agent_runtime import RunSessionState, load_workflow
+from spinalhdl_enhance.deepseek_interceptor import DeepSeekReasoningInterceptor
 from spinalhdl_enhance.domain.models import ExecutionConfig
 from spinalhdl_enhance.tools.rag_mcp_tool import RAGMCPTool
 from spinalhdl_enhance.tools.run_context_tool import RunContextTool
@@ -647,15 +648,23 @@ class HDLAgent:
         return list(runtime_tools) if isinstance(runtime_tools, list) else []
 
     def _memory_enabled(self) -> bool:
-        raw = os.getenv("SPINALHDL_ENABLE_MEMORY", "").strip().lower()
-        if raw in {"1", "true", "yes", "on"}:
-            return True
-        if raw in {"0", "false", "no", "off"}:
-            return False
-
         model = (os.getenv("MODEL") or os.getenv("OPENAI_MODEL_NAME") or "").strip().lower()
         api_base = (os.getenv("OPENAI_API_BASE") or os.getenv("OPENAI_BASE_URL") or "").strip().lower()
-        # Unified memory needs embedding queries; NVIDIA's OpenAI-compatible chat endpoint often lacks them.
+        is_deepseek = "deepseek" in api_base or "deepseek" in model
+
+        raw = os.getenv("SPINALHDL_ENABLE_MEMORY", "").strip().lower()
+        if raw in {"0", "false", "no", "off"}:
+            return False
+        
+        # DeepSeek and NVIDIA NIM don't support the default OpenAI embeddings/models 
+        # used by CrewAI memory. We disable memory for them by default to avoid 
+        # "gpt-4o-mini" fallback errors.
+        if is_deepseek:
+            return False
+
+        if raw in {"1", "true", "yes", "on"}:
+            return True
+
         if model.startswith("nvidia_nim/") or "integrate.api.nvidia.com" in api_base:
             return False
         return True
@@ -747,15 +756,28 @@ class HDLAgent:
             process=Process.sequential,
             verbose=True,
             memory=self._memory_enabled(),
+            manager_llm=self._llm_model(),
         )
 
-    def _llm_model(self) -> str:
+    def _llm_model(self) -> Any:
         _normalize_nim_runtime_env()
-        return (
-            os.getenv("MODEL")
-            or os.getenv("OPENAI_MODEL_NAME")
-            or "openai/gpt-4o-mini"
-        )
+        model_name = os.getenv("MODEL") or os.getenv("OPENAI_MODEL_NAME")
+        if not model_name:
+            return None
+
+        # Attach interceptor for DeepSeek models to handle reasoning_content.
+        # This fixes the "reasoning_content must be passed back" 400 error.
+        api_base = (os.getenv("OPENAI_API_BASE") or os.getenv("OPENAI_BASE_URL") or "").lower()
+        is_deepseek = (model_name and "deepseek" in model_name.lower()) or "deepseek" in api_base
+
+        if is_deepseek:
+            return LLM(
+                model=model_name,
+                base_url=os.getenv("OPENAI_API_BASE") or os.getenv("OPENAI_BASE_URL"),
+                api_key=os.getenv("OPENAI_API_KEY"),
+                interceptor=DeepSeekReasoningInterceptor()
+            )
+        return model_name
 
     @before_kickoff
     def _before_kickoff(self, inputs: dict[str, Any]) -> dict[str, Any]:
@@ -1105,6 +1127,35 @@ class SpinalHDLCodeGeneratorOrchestrator:
 
     def run(self, user_prompt: str) -> dict[str, Any]:
         self._open_event_log()
+        
+        prompt_len = len(user_prompt)
+        if prompt_len > 12000:
+            try:
+                from spinalhdl_enhance.tools.document_search_tool import DocumentSearchTool
+                from spinalhdl_enhance.tools.document_reading_tools import ReadMarkdownOutlineTool, ReadFileSectionTool
+                full_prompt_path = self.output_dir / "full_prompt.md"
+                full_prompt_path.write_text(user_prompt, encoding="utf-8")
+                
+                user_prompt = (
+                    user_prompt[:12000] + 
+                    f"\n\n...[TRUNCATED. The original requirement document is {prompt_len} characters long. "
+                    f"It has been saved to {full_prompt_path.absolute()}. "
+                    "You MUST use the 'Read Markdown Outline', 'Read File Section', and 'Requirement Document Search' tools to iteratively query and read specific details from the full document if you need them to generate the complete design.]"
+                )
+                
+                search_tool = DocumentSearchTool(document_path=str(full_prompt_path.absolute()))
+                outline_tool = ReadMarkdownOutlineTool()
+                section_tool = ReadFileSectionTool()
+                
+                self.framework.runtime_tools.extend([search_tool, outline_tool, section_tool])
+                
+                for ag in [self.code_generator_agent, self.testbench_generator_agent, self.verification_agent]:
+                    if hasattr(ag, "tools") and isinstance(ag.tools, list):
+                        if not any(isinstance(t, DocumentSearchTool) for t in ag.tools):
+                            ag.tools.extend([search_tool, outline_tool, section_tool])
+            except Exception as e:
+                pass
+
         self._persist_run_manifest(user_prompt)
         result = PipelineResult(
             run_id=self.run_id,
