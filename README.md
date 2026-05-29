@@ -103,7 +103,13 @@
 - `uv`
 - `sbt`
 - `verilator`（推荐）或 `iverilog + vvp`
+- crewai
 
+安装crewai
+
+```
+uv pip install crewai
+```
 安装依赖：
 
 ```bash

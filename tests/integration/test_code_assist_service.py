@@ -46,6 +46,38 @@ class CodeAssistServiceIntegrationTest(unittest.TestCase):
             else:
                 os.environ["SPINALHDL_ENHANCE_SKIP_LLM"] = old_skip_llm
 
+    def test_multitask_validation_rejects_generatedtop_for_required_module(self) -> None:
+        cfg = ExecutionConfig(
+            hdl_target="verilog",
+            max_iterations=1,
+            syntax_check=False,
+            simulation=False,
+            agent_name="HDLAgentTest",
+        )
+        result = {
+            "success": True,
+            "module_name": "GeneratedTop",
+            "verilog_code": (
+                "module GeneratedTop (\n"
+                "  input wire [7:0] din,\n"
+                "  output wire [7:0] dout\n"
+                ");\n"
+                "  assign dout = din;\n"
+                "endmodule\n"
+            ),
+        }
+
+        error = CodeAssistService._validate_multi_task_subtask_result(
+            cfg=cfg,
+            task_prompt="Required top module name: instr_mem",
+            result=result,
+            expected_module="instr_mem",
+            is_explicit_passthrough=False,
+            is_trivial_passthrough=lambda code: "assign dout = din" in code,
+        )
+
+        self.assertIn("Rejected placeholder Verilog", error)
+
 
 if __name__ == "__main__":
     unittest.main()

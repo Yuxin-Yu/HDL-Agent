@@ -22,6 +22,7 @@ from spinalhdl_enhance.workflow_context import WorkflowContext
 
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+STATUS_PROMPT_PREVIEW_CHARS = 2000
 
 
 def _bool_from_env(key: str, default: bool) -> bool:
@@ -86,6 +87,15 @@ def _safe_file_under(root: Path, path_text: str) -> Path | None:
     if not resolved_candidate.exists() or not resolved_candidate.is_file():
         return None
     return resolved_candidate
+
+
+def _clip_status_prompt(prompt: str) -> str:
+    if len(prompt) <= STATUS_PROMPT_PREVIEW_CHARS:
+        return prompt
+    return (
+        prompt[:STATUS_PROMPT_PREVIEW_CHARS]
+        + f"\n\n[... clipped for status payload, original length: {len(prompt)} chars ...]"
+    )
 
 
 class _EventStream(io.TextIOBase):
@@ -502,7 +512,8 @@ class SessionManager:
             "stop_requested": False,
             "stop_message": "",
             "active_stage": "idle",
-            "prompt": prompt,
+            "prompt": _clip_status_prompt(prompt),
+            "prompt_chars": len(prompt),
         }
         with self._lock:
             self._sessions[session_id] = sess

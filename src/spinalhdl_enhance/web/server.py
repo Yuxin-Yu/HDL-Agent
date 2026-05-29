@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import hashlib
 import json
 import mimetypes
 import os
+import re
 import subprocess
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -31,6 +33,10 @@ from spinalhdl_enhance.web.sessions import SessionManager, json_dumps
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 ENV_PATH = PROJECT_ROOT / ".env"
 WEB_ROOT = Path(__file__).resolve().parent
+SUPPORTED_PROMPT_TEXT_SUFFIXES = {".txt", ".md", ".markdown", ".mdx", ".prompt", ".json"}
+_BLOCKING_API_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=max(1, int(os.getenv("HDL_AGENT_WEB_API_WORKERS", "4")))
+)
 
 
 _SESSIONS = SessionManager()
@@ -81,6 +87,73 @@ def _coerce_max_iterations(value: Any) -> int:
     except Exception:
         parsed = 3
     return max(1, min(20, parsed))
+
+
+def _strip_path_quotes(path_text: str) -> str:
+    return (path_text or "").strip().strip('"').strip("'")
+
+
+def _windows_path_to_wsl(path_text: str) -> Path | None:
+    cleaned = _strip_path_quotes(path_text)
+    if not re.match(r"^[a-zA-Z]:[\\/]", cleaned):
+        return None
+    win_path = PureWindowsPath(cleaned)
+    drive = win_path.drive.rstrip(":").lower()
+    if not drive:
+        return None
+    return Path("/mnt") / drive / Path(*win_path.parts[1:])
+
+
+def _resolve_existing_prompt_path(path_text: str) -> Path | None:
+    cleaned = _strip_path_quotes(path_text)
+    if not cleaned:
+        return None
+    # Paths longer than 4096 chars exceed typical filesystem limits (PATH_MAX).
+    # Skip resolution to avoid unnecessary stat calls on prompt text that was
+    # already materialized from a file.
+    if len(cleaned) > 4096:
+        return None
+    candidates = [Path(cleaned).expanduser()]
+    wsl_path = _windows_path_to_wsl(cleaned)
+    if wsl_path is not None:
+        candidates.append(wsl_path)
+
+    for candidate in candidates:
+        try:
+            if candidate.exists():
+                return candidate.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _materialize_text_prompt_payload(data: Any) -> Any:
+    """Resolve text prompt paths for synchronous assist endpoints.
+
+    Background agent runs resolve paths inside the runner so they can preserve
+    file labels. The direct assist endpoints do not go through that path, so we
+    expand lightweight text files here before handing off to the service layer.
+    """
+    if not isinstance(data, dict):
+        return data
+    prompt = str(data.get("prompt", "") or "").strip()
+    if not prompt:
+        return data
+    prompt_path = _resolve_existing_prompt_path(prompt)
+    if prompt_path is None or not prompt_path.is_file():
+        return data
+    if prompt_path.suffix.lower() not in SUPPORTED_PROMPT_TEXT_SUFFIXES:
+        return data
+    resolved = dict(data)
+    resolved["prompt"] = prompt_path.read_text(encoding="utf-8").strip()
+    resolved["prompt_source_path"] = str(prompt_path)
+    return resolved
+
+
+async def _run_blocking_api(handler, data: Any) -> tuple[int, dict[str, Any]]:
+    loop = asyncio.get_running_loop()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        return await loop.run_in_executor(executor, handler, data)
 
 
 def _agent_run_links(session_id: str) -> dict[str, str]:
@@ -317,6 +390,21 @@ async def app(scope, receive, send) -> None:
             await send({"type": "http.response.start", "status": status, "headers": headers})
             await send({"type": "http.response.body", "body": payload})
             return
+            
+        # First try to decode as UTF-8 text (for .md, .txt)
+        try:
+            # Simple heuristic: if it contains null bytes, it's probably binary
+            if b"\x00" not in body:
+                text = body.decode("utf-8")
+                # Exclude common binary headers that might happen to decode
+                if not (text.startswith("%PDF-") or text.startswith("\x89PNG")):
+                    status, headers, payload = _json_response(200, {"text": text, "file_size": len(body)})
+                    await send({"type": "http.response.start", "status": status, "headers": headers})
+                    await send({"type": "http.response.body", "body": payload})
+                    return
+        except UnicodeDecodeError:
+            pass
+
         tmp_path = None
         try:
             from spinalhdl_enhance.prompt_entry import MinerUPromptExtractor, MinerUPromptOptions
@@ -354,7 +442,13 @@ async def app(scope, receive, send) -> None:
         return
 
     if path == "/api/v1/agent/runs" and method == "POST":
-        data = _read_body(body)
+        try:
+            data = _materialize_text_prompt_payload(_read_body(body))
+        except Exception as exc:
+            status, headers, payload = _json_response(400, {"error": f"Failed to read prompt file: {exc}"})
+            await send({"type": "http.response.start", "status": status, "headers": headers})
+            await send({"type": "http.response.body", "body": payload})
+            return
         if not isinstance(data, dict):
             status, headers, payload = _json_response(400, {"error": "Invalid body: expected JSON object"})
             await send({"type": "http.response.start", "status": status, "headers": headers})
@@ -495,29 +589,40 @@ async def app(scope, receive, send) -> None:
             return
 
     if path == "/api/sessions" and method == "POST":
-        data = _read_body(body) or {}
+        try:
+            data = _materialize_text_prompt_payload(_read_body(body) or {})
+        except Exception as exc:
+            status, headers, payload = _json_response(400, {"error": f"Failed to read prompt file: {exc}"})
+            await send({"type": "http.response.start", "status": status, "headers": headers})
+            await send({"type": "http.response.body", "body": payload})
+            return
         prompt = str(data.get("prompt", "")).strip()
         if not prompt:
             status, headers, payload = _json_response(400, {"error": "prompt is required"})
             await send({"type": "http.response.start", "status": status, "headers": headers})
             await send({"type": "http.response.body", "body": payload})
             return
-        try:
-            max_iterations = int(data.get("max_iterations", 3))
-        except Exception:
-            max_iterations = 3
-        max_iterations = max(1, min(20, max_iterations))
+        max_iterations = _coerce_max_iterations(data.get("max_iterations", os.getenv("MAX_ITERATIONS", "3")))
         hdl_target = str(data.get("hdl_target", os.getenv("HDL_TARGET", "spinalhdl"))).strip() or "spinalhdl"
-
-        verilator_syntax = os.getenv("ENABLE_VERILATOR_SYNTAX_CHECK", "1").strip() != "0"
-        verilator_simulation = os.getenv("ENABLE_VERILATOR_SIMULATION", "1").strip() != "0"
+        syntax_value = data.get("syntax_check", data.get("verilator_syntax", os.getenv("ENABLE_VERILATOR_SYNTAX_CHECK", "1")))
+        simulation_value = data.get("simulation", data.get("verilator_simulation", os.getenv("ENABLE_VERILATOR_SIMULATION", "1")))
+        waveform_value = data.get("waveform", data.get("verilator_waveform", os.getenv("ENABLE_WAVEFORM", "1")))
+        workflow_raw = data.get("workflow_file")
+        if workflow_raw is None:
+            workflow_raw = os.getenv("SPINALHDL_WORKFLOW_FILE", "")
+        agent_raw = data.get("agent_name")
+        if agent_raw is None:
+            agent_raw = os.getenv("HDL_AGENT_NAME", "HDLAgent")
 
         sess = _SESSIONS.create(
             prompt=prompt,
             max_iterations=max_iterations,
             hdl_target=hdl_target,
-            verilator_syntax=verilator_syntax,
-            verilator_simulation=verilator_simulation,
+            verilator_syntax=_bool_from_value(syntax_value, True),
+            verilator_simulation=_bool_from_value(simulation_value, True),
+            verilator_waveform=_bool_from_value(waveform_value, True),
+            workflow_file=(str(workflow_raw).strip() or None),
+            agent_name=(str(agent_raw).strip() or None),
         )
         status, headers, payload = _json_response(200, {"session_id": sess.session_id})
         await send({"type": "http.response.start", "status": status, "headers": headers})
@@ -525,35 +630,37 @@ async def app(scope, receive, send) -> None:
         return
 
     if path == "/api/code/generate" and method == "POST":
-        status_code, payload_data = handle_code_generate_request(_read_body(body) or {})
+        request_data = _materialize_text_prompt_payload(_read_body(body) or {})
+        status_code, payload_data = await _run_blocking_api(handle_code_generate_request, request_data)
         status, headers, payload = _json_response(status_code, payload_data)
         await send({"type": "http.response.start", "status": status, "headers": headers})
         await send({"type": "http.response.body", "body": payload})
         return
 
     if path == "/api/lint/analyze" and method == "POST":
-        status_code, payload_data = handle_lint_analyze_request(_read_body(body) or {})
+        status_code, payload_data = await _run_blocking_api(handle_lint_analyze_request, _read_body(body) or {})
         status, headers, payload = _json_response(status_code, payload_data)
         await send({"type": "http.response.start", "status": status, "headers": headers})
         await send({"type": "http.response.body", "body": payload})
         return
 
     if path == "/api/lint/fix" and method == "POST":
-        status_code, payload_data = handle_lint_fix_request(_read_body(body) or {})
+        status_code, payload_data = await _run_blocking_api(handle_lint_fix_request, _read_body(body) or {})
         status, headers, payload = _json_response(status_code, payload_data)
         await send({"type": "http.response.start", "status": status, "headers": headers})
         await send({"type": "http.response.body", "body": payload})
         return
 
     if path == "/api/property/generate" and method == "POST":
-        status_code, payload_data = handle_property_generate_request(_read_body(body) or {})
+        request_data = _materialize_text_prompt_payload(_read_body(body) or {})
+        status_code, payload_data = await _run_blocking_api(handle_property_generate_request, request_data)
         status, headers, payload = _json_response(status_code, payload_data)
         await send({"type": "http.response.start", "status": status, "headers": headers})
         await send({"type": "http.response.body", "body": payload})
         return
 
     if path == "/api/property/validate" and method == "POST":
-        status_code, payload_data = handle_property_validate_request(_read_body(body) or {})
+        status_code, payload_data = await _run_blocking_api(handle_property_validate_request, _read_body(body) or {})
         status, headers, payload = _json_response(status_code, payload_data)
         await send({"type": "http.response.start", "status": status, "headers": headers})
         await send({"type": "http.response.body", "body": payload})

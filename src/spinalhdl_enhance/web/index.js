@@ -3962,7 +3962,7 @@
           hdl_target: $("hdlTarget").value,
         };
         try{
-          const data = await apiJson("POST", "/api/sessions", payload);
+          const data = await apiJson("POST", "/api/v1/agent/runs", payload);
           state.sessionId = data.session_id;
           $("sessionId").textContent = data.session_id;
           $("sessionId").title = data.session_id;

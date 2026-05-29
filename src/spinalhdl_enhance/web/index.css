@@ -453,14 +453,18 @@
         gap:10px;
         min-width:0;
       }
-      .commandInput input[type="text"]{
+      .commandInput textarea{
         width:100%;
+        min-height:22px;
+        max-height:120px;
+        resize:vertical;
         background:transparent;
         border:none;
         outline:none;
         color:var(--fg0);
         font-size:14px;
         line-height:1.4;
+        font-family:inherit;
       }
       .commandMeta{
         display:flex;

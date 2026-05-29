@@ -320,6 +320,7 @@ class WebCodeApiTest(unittest.TestCase):
             hdl_target="verilog",
             verilator_syntax=False,
             verilator_simulation=True,
+            verilator_waveform=True,
             workflow_file="workflow.yaml",
             agent_name="HDLAgent",
         )
@@ -440,6 +441,68 @@ class WebCodeApiTest(unittest.TestCase):
         self.assertEqual(payload["session_id"], "sess123")
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["quick_lint"]["issue_count"], 0)
+
+    def test_code_generate_materializes_markdown_prompt_path_preserving_newlines(self) -> None:
+        mocked_response = CodeAssistResponse(
+            session_id="sessmd",
+            run_id="runmd",
+            status="ok",
+            artifact_id="rtl_v1",
+            rtl_path="/tmp/final_src.v",
+            verilog_path="/tmp/final.v",
+            testbench_path="/tmp/final_tb.v",
+            design_session_path="/tmp/design_session.json",
+            quick_lint=QuickLintResult(passed=True, issue_count=0, log="skipped"),
+            result={"success": True},
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            prompt_path = Path(tmpdir) / "riscv.md"
+            prompt_path.write_text("# RISC-V\n\n---\n\n## 6.2 指令存储器模块\n", encoding="utf-8")
+            with patch(
+                "spinalhdl_enhance.api.code_api.CAPABILITY_WORKFLOW_COORDINATOR.generate_code",
+                return_value=mocked_response,
+            ) as generate_mock:
+                status, payload = asyncio.run(
+                    _call_app(
+                        "POST",
+                        "/api/code/generate",
+                        {
+                            "prompt": str(prompt_path),
+                            "hdl_target": "verilog",
+                        },
+                    )
+                )
+
+        sent_payload = generate_mock.call_args.args[0]
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["session_id"], "sessmd")
+        self.assertIn("# RISC-V\n\n---\n\n## 6.2", sent_payload["prompt"])
+        self.assertEqual(sent_payload["prompt_source_path"], str(prompt_path.resolve()))
+
+    def test_agent_runs_materializes_markdown_prompt_path(self) -> None:
+        fake_session = RunSession(session_id="apimd")
+        fake_session.status = {"run_status": "idle"}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            prompt_path = Path(tmpdir) / "doc.md"
+            prompt_path.write_text("# Title\n\n## 6.1 PC\n", encoding="utf-8")
+            with patch(
+                "spinalhdl_enhance.web.server._SESSIONS.create",
+                return_value=fake_session,
+            ) as create_mock:
+                status, payload = asyncio.run(
+                    _call_app(
+                        "POST",
+                        "/api/v1/agent/runs",
+                        {
+                            "prompt": str(prompt_path),
+                            "hdl_target": "verilog",
+                        },
+                    )
+                )
+
+        self.assertEqual(status, 202)
+        self.assertEqual(payload["session_id"], "apimd")
+        self.assertIn("# Title\n\n## 6.1 PC", create_mock.call_args.kwargs["prompt"])
 
     def test_lint_endpoints_return_service_payloads(self) -> None:
         analyze_response = LintAnalyzeResponse(

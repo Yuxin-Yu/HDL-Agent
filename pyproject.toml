@@ -23,3 +23,8 @@ build-backend = "hatchling.build"
 
 [tool.crewai]
 type = "crew"
+
+[[tool.uv.index]]
+name = "tuna"
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true

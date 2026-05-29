@@ -648,6 +648,8 @@ class HDLAgent:
         return list(runtime_tools) if isinstance(runtime_tools, list) else []
 
     def _memory_enabled(self) -> bool:
+        if os.getenv("SPINALHDL_ENHANCE_SKIP_LLM", "").strip().lower() in {"1", "true", "yes", "on"}:
+            return False
         model = (os.getenv("MODEL") or os.getenv("OPENAI_MODEL_NAME") or "").strip().lower()
         api_base = (os.getenv("OPENAI_API_BASE") or os.getenv("OPENAI_BASE_URL") or "").strip().lower()
         is_deepseek = "deepseek" in api_base or "deepseek" in model
@@ -1127,34 +1129,49 @@ class SpinalHDLCodeGeneratorOrchestrator:
 
     def run(self, user_prompt: str) -> dict[str, Any]:
         self._open_event_log()
-        
+
         prompt_len = len(user_prompt)
         if prompt_len > 12000:
-            try:
-                from spinalhdl_enhance.tools.document_search_tool import DocumentSearchTool
-                from spinalhdl_enhance.tools.document_reading_tools import ReadMarkdownOutlineTool, ReadFileSectionTool
-                full_prompt_path = self.output_dir / "full_prompt.md"
-                full_prompt_path.write_text(user_prompt, encoding="utf-8")
-                
-                user_prompt = (
-                    user_prompt[:12000] + 
-                    f"\n\n...[TRUNCATED. The original requirement document is {prompt_len} characters long. "
-                    f"It has been saved to {full_prompt_path.absolute()}. "
-                    "You MUST use the 'Read Markdown Outline', 'Read File Section', and 'Requirement Document Search' tools to iteratively query and read specific details from the full document if you need them to generate the complete design.]"
-                )
-                
-                search_tool = DocumentSearchTool(document_path=str(full_prompt_path.absolute()))
-                outline_tool = ReadMarkdownOutlineTool()
-                section_tool = ReadFileSectionTool()
-                
-                self.framework.runtime_tools.extend([search_tool, outline_tool, section_tool])
-                
-                for ag in [self.code_generator_agent, self.testbench_generator_agent, self.verification_agent]:
-                    if hasattr(ag, "tools") and isinstance(ag.tools, list):
-                        if not any(isinstance(t, DocumentSearchTool) for t in ag.tools):
-                            ag.tools.extend([search_tool, outline_tool, section_tool])
-            except Exception as e:
-                pass
+            # Check if this is an enriched subtask prompt (has "Reference: Document section").
+            # In that case, preserve the task description and trim only the reference part.
+            ref_match = re.search(r'\n\s*---\s*Reference:\s*Document section', user_prompt)
+            if ref_match:
+                task_part = user_prompt[:ref_match.start()].strip()
+                ref_part = user_prompt[ref_match.start():]
+                # Keep task description intact, trim reference to leave room for
+                # workflow guidance and generation rules (~6000 chars overhead).
+                max_ref_len = 12000 - len(task_part) - 200
+                if max_ref_len > 1000:
+                    ref_part = ref_part[:max_ref_len] + "\n\n[... reference section truncated to fit prompt limit ...]"
+                else:
+                    ref_part = ref_part[:1000] + "\n\n[... reference truncated ...]"
+                user_prompt = task_part + "\n\n" + ref_part
+            else:
+                try:
+                    from spinalhdl_enhance.tools.document_search_tool import DocumentSearchTool
+                    from spinalhdl_enhance.tools.document_reading_tools import ReadMarkdownOutlineTool, ReadFileSectionTool
+                    full_prompt_path = self.output_dir / "full_prompt.md"
+                    full_prompt_path.write_text(user_prompt, encoding="utf-8")
+
+                    user_prompt = (
+                        user_prompt[:12000] +
+                        f"\n\n...[TRUNCATED. The original requirement document is {prompt_len} characters long. "
+                        f"It has been saved to {full_prompt_path.absolute()}. "
+                        "You MUST use the 'Read Markdown Outline', 'Read File Section', and 'Requirement Document Search' tools to iteratively query and read specific details from the full document if you need them to generate the complete design.]"
+                    )
+
+                    search_tool = DocumentSearchTool(document_path=str(full_prompt_path.absolute()))
+                    outline_tool = ReadMarkdownOutlineTool()
+                    section_tool = ReadFileSectionTool()
+
+                    self.framework.runtime_tools.extend([search_tool, outline_tool, section_tool])
+
+                    for ag in [self.code_generator_agent, self.testbench_generator_agent, self.verification_agent]:
+                        if hasattr(ag, "tools") and isinstance(ag.tools, list):
+                            if not any(isinstance(t, DocumentSearchTool) for t in ag.tools):
+                                ag.tools.extend([search_tool, outline_tool, section_tool])
+                except Exception as e:
+                    pass
 
         self._persist_run_manifest(user_prompt)
         result = PipelineResult(
@@ -1227,6 +1244,7 @@ class SpinalHDLCodeGeneratorOrchestrator:
                 conversion_success, verilog_code, conversion_error, module_name = self._convert_source_to_verilog(
                     source_code=source_code,
                     module_name=result.module_name,
+                    prompt=user_prompt,
                 )
 
                 if not conversion_success:
@@ -1499,11 +1517,13 @@ User prompt:
             return self._normalize_chisel_code(source_raw, prompt)
         return self._normalize_spinalhdl_code(source_raw, prompt)
 
-    def _convert_source_to_verilog(self, source_code: str, module_name: str) -> tuple[bool, str, str, str]:
+    def _convert_source_to_verilog(self, source_code: str, module_name: str, prompt: str = "") -> tuple[bool, str, str, str]:
         if self.hdl_target == "verilog":
             detected_module = self._extract_module_name_from_verilog(source_code) or module_name
             if not self._extract_module_name_from_verilog(source_code):
                 return False, "", "No top module found in generated Verilog code.", module_name
+            if self._is_placeholder_verilog(source_code, prompt=prompt):
+                return False, "", "Generated Verilog is a fallback placeholder, not the requested design.", module_name
             return True, source_code, "", _sanitize_identifier(detected_module, module_name)
         if self.hdl_target == "chisel":
             return ChiselToVerilogTool.convert(
@@ -1658,6 +1678,9 @@ Mandatory rules:
 1) Output pure Verilog code only, optionally wrapped by [BEGIN]/[DONE].
 2) Define exactly one top module and keep module/port syntax valid for Verilator.
 3) This is retry iteration {iteration}. Fix prior issues exactly.
+4) CRITICAL: Even if the reference document says "not implemented" or "left for future extension",
+   you MUST still generate a basic/skeleton Verilog module that compiles. Never return explanatory
+   text without code. Always provide at least a minimal working module definition.
 
 User requirement:
 {prompt}
@@ -1676,8 +1699,15 @@ Feedback from previous failed iteration:
         self._persist_prompt_snapshot("generate_verilog", generation_prompt, iteration=iteration)
         try:
             generation_result = self.code_generator_agent.kickoff(generation_prompt)
-            return getattr(generation_result, "raw", str(generation_result))
-        except Exception:
+            raw_output = getattr(generation_result, "raw", str(generation_result))
+            # Log the raw output for debugging
+            output_preview = raw_output[:500] if len(raw_output) > 500 else raw_output
+            print(f"[DEBUG] LLM raw output preview (iteration {iteration}): {output_preview}")
+            return raw_output
+        except Exception as e:
+            import traceback
+            print(f"Exception during code_generator_agent kickoff (Verilog): {e}")
+            traceback.print_exc()
             return self._fallback_verilog_from_prompt(prompt, feedback)
 
     def _normalize_spinalhdl_code(self, raw_text: str, prompt: str) -> str:
@@ -1709,9 +1739,45 @@ Feedback from previous failed iteration:
     def _normalize_verilog_code(self, raw_text: str, prompt: str) -> str:
         code = _extract_marked_or_fenced_code(raw_text)
         if not code:
+            print(f"[WARNING] _normalize_verilog_code: extracted code is empty")
+            print(f"[DEBUG] Raw LLM output (first 500 chars): {raw_text[:500]}")
             code = self._fallback_verilog_from_prompt(prompt=prompt, feedback="")
             code = _extract_marked_or_fenced_code(code)
+        # Additional check: if code doesn't contain 'module', it's likely not valid Verilog
+        if code and "module" not in code.lower():
+            print(f"[WARNING] Extracted code doesn't contain 'module' keyword")
+            print(f"[DEBUG] Extracted content (first 300 chars): {code[:300]}")
         return code.strip()
+
+    @staticmethod
+    def _is_explicit_passthrough_prompt(prompt: str) -> bool:
+        lowered = (prompt or "").lower()
+        return any(
+            token in lowered
+            for token in {
+                "passthrough",
+                "pass-through",
+                "pass through",
+                "identity module",
+                "identity wire",
+                "透传",
+                "直通",
+            }
+        )
+
+    @staticmethod
+    def _is_placeholder_verilog(verilog_code: str, prompt: str = "") -> bool:
+        code = verilog_code or ""
+        if "FALLBACK_VERILOG_PLACEHOLDER" in code or "PLACEHOLDER" in code:
+            return True
+        if SpinalHDLCodeGeneratorOrchestrator._is_explicit_passthrough_prompt(prompt):
+            return False
+        return (
+            bool(re.search(r"\bmodule\s+GeneratedTop\b", code))
+            and bool(re.search(r"\bdin\b", code))
+            and bool(re.search(r"\bdout\b", code))
+            and bool(re.search(r"\bassign\s+dout\s*=\s*din\s*;", code))
+        )
 
     @staticmethod
     def _extract_module_name_from_verilog(verilog_code: str) -> str:
@@ -2036,7 +2102,11 @@ case class GeneratedTop() extends Component {
   io.value := counter
 }
 [DONE]"""
+        # LLM produced no usable code — return a placeholder that WILL FAIL synthesis
+        # so the orchestrator retries instead of silently passing.
         return """[BEGIN]
+// FALLBACK: LLM did not generate usable code. This placeholder will fail conversion.
+// The orchestrator should retry with the previous failure feedback.
 package projectname
 
 import spinal.core._
@@ -2047,7 +2117,7 @@ case class GeneratedTop() extends Component {
     val din = in UInt(8 bits)
     val dout = out UInt(8 bits)
   }
-  io.dout := io.din
+  io.dout := io.din  // PLACEHOLDER: trivial passthrough, not the requested design
 }
 [DONE]"""
 
@@ -2113,12 +2183,9 @@ module GeneratedTop (
 endmodule
 [DONE]"""
         return """[BEGIN]
-module GeneratedTop (
-  input  wire [7:0] din,
-  output wire [7:0] dout
-);
-  assign dout = din;
-endmodule
+// FALLBACK_VERILOG_PLACEHOLDER: LLM did not generate usable Verilog.
+// This intentionally contains no module so conversion fails and the retry loop
+// cannot silently accept a trivial passthrough as the requested design.
 [DONE]"""
 
     def _persist_iteration(
