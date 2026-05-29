@@ -15,6 +15,8 @@
 - WebUI 支持 PDF/图片上传作为 prompt 输入（对齐 CLI）
 - 语法或仿真失败时自动反馈并重试（最多 3 轮）
 - 第二、三轮重试时携带历史问题、历史生成代码、历史报错信息
+- **多任务处理机制**：自动检测并拆分用户 prompt 为多个独立设计子任务，支持顺序/并行执行
+- **Markdown 大文档支持**：对超长 Markdown 规格文档（>12000 字符），提供大纲读取、章节定位和关键词搜索三种文档工具
 
 当前已实现的扩展能力（对应 TRD Phase 1-3）：
 - `ExecutionConfig` 显式运行配置对象，CLI/Web/Service 层不再依赖 env patch 传递核心参数
@@ -28,6 +30,9 @@
 - Lint Assist 增强：修复预览 dry_run 模式、规则分级输出、豁免建议生成、diff_preview 返回
 - Property Assist 增强：7 种场景属性生成（Counter/FIFO/FSM/ALU/握手协议等）、属性分类与分组、失败诊断与精化建议
 - 自动化测试已覆盖 Code / Lint / Property 主链路与 Web API request/response
+- **多任务处理机制**（`MultiTaskService`）：LLM 驱动 + 结构化启发的智能任务拆分，支持长文档的顺序/并行子任务编排
+- **Markdown 文档阅读工具**（`ReadMarkdownOutlineTool` / `ReadFileSectionTool` / `DocumentSearchTool`）：超长规格文档的三阶段阅读策略（大纲→章节定位→关键词搜索）
+- **DeepSeek API 兼容**（`DeepSeekReasoningInterceptor`）：自动清理 `reasoning_content`，确保多轮对话与 CrewAI memory 兼容
 
 ## 目录
 
@@ -48,6 +53,9 @@
 - [4.5.3 子能力 API（Phase 1-3）](#453-子能力-apiphase-1-3)
 - [4.6 MinerU 参数（可选）](#46-mineru-参数可选)
 - [5. 多级反馈与 Memory 机制（重点）](#5-多级反馈与-memory-机制重点)
+- [5.1 多任务处理机制](#51-多任务处理机制)
+- [5.2 Markdown 大文档阅读工具](#52-markdown-大文档阅读工具)
+- [5.3 DeepSeek API 兼容](#53-deepseek-api-兼容)
 - [6. 架构图](#6-架构图)
 - [6.1 Crew/Task 执行架构](#61-crewtask-执行架构)
 - [6.2 Agent 架构图](#62-agent-架构图)
@@ -250,7 +258,7 @@ uv run run_crew --prompt-path prompts/counter.txt
 ```
 
 支持后缀：
-- 文本：`.txt` `.md` `.prompt` `.json`
+- 文本：`.txt` `.md` `.markdown` `.mdx` `.prompt` `.json`
 - 文档：`.pdf` `.png` `.jpg` `.jpeg` `.bmp` `.webp` `.gif` `.tiff` `.jp2`（通过 MinerU 自动抽取文本）
 
 说明：
@@ -290,6 +298,9 @@ ENABLE_WAVEFORM=1
 CHISEL_TEMPLATE_PATH=
 CHISEL_TEMPLATE_REPO=https://github.com/chipsalliance/chisel-template.git
 CHISEL_TEMPLATE_REF=main
+# 多任务处理
+SPINALHDL_MULTITASK_ISOLATE_MEMORY=1
+SPINALHDL_TASK_SPLIT_TIMEOUT=45
 CONTEXT7_API_URL=
 CONTEXT7_API_TOKEN=
 CONTEXT7_MCP_SOURCE_PATH=~/llm/mineru-pdfhub
@@ -562,11 +573,79 @@ uv run run_crew \
 - 默认在 `MODEL=nvidia_nim/...` 或 `OPENAI_API_BASE` 指向 `integrate.api.nvidia.com` 时自动关闭（避免 Unified Memory embedding 查询 404）
 - 可通过 `SPINALHDL_ENABLE_MEMORY=1` 强制开启，或 `SPINALHDL_ENABLE_MEMORY=0` 强制关闭
 
-这使二三轮在“显式历史反馈 + Agent 记忆”双重上下文下修复问题。
+这使二三轮在”显式历史反馈 + Agent 记忆”双重上下文下修复问题。
 
 另外新增 `HDL Run Context` 工具：
 - `code_generator` / `testbench_generator` / `verification_agent` 可按需读取最近几轮 turn/session 信息
 - 工具返回 `run_session.json` 的受控裁剪视图，可选择附带最近 HDL / Verilog / testbench 片段预览
+
+### 5.1 多任务处理机制
+
+当用户输入包含多个独立 HDL 设计任务时（例如一份涵盖 ALU、寄存器堆、PC、译码器等多个模块的完整处理器设计文档），框架会自动将整个 prompt 拆分为多个独立子任务并分别执行。
+
+**拆分策略（三级回退）：**
+
+1. **LLM 大纲式拆分**（首选）：对结构化 Markdown 文档，提取标题大纲（table of contents）发送给 LLM 分析，由 LLM 选择可独立实现的设计章节，然后自动将对应章节的完整内容附加到每个子任务中。
+2. **结构化启发式拆分**（LLM 失败时的回退）：基于文档中的 Verilog module 声明、模块关键词（ALU、FIFO、PC、寄存器堆等）和章节层级结构，启发式识别可独立执行的叶子级设计模块，跳过概述/附录/编译/仿真等非设计章节。自动去重：当父章节与子章节均为设计任务时，优先选择子章节以避免重复。
+3. **单任务回退**：无法拆分时将整个文档作为单个任务处理。
+
+**子任务上下文注入：**
+
+每个拆分后的子任务会自动注入相关文档章节的完整内容作为参考上下文，确保：
+- 通过双语 HDL 术语映射表（英文↔中文）实现跨语言章节匹配（如 “ALU” ↔ “算术逻辑”）
+- 基于章节编号（如 `4.2.2`）的精确匹配，优先使用最具体的节号
+- 节内容截断保护：控制注入 prompt 不超过 9000 字节，优先保留代码块
+
+**执行方式：**
+
+CLI 使用 `--multi-task` 和 `--max-parallel` 参数控制：
+
+```bash
+# 启用多任务处理（自动拆分并顺序执行）
+uv run run_crew --multi-task --prompt-path docs/RISC-V处理器设计指南.md
+
+# 设置并行子任务数上限
+uv run run_crew --multi-task --max-parallel 4 --prompt-path docs/design_spec.md
+```
+
+子任务执行时会通过环境变量 patch 自动隔离 memory（默认 `SPINALHDL_MULTITASK_ISOLATE_MEMORY=1`），避免子任务间的上下文污染。
+
+汇总输出（`multi_task_summary.json`）会包含：
+- 每个子任务的成功/失败状态、执行耗时、错误信息
+- 各子任务生成的 Verilog/源代码拼接产物
+- 整体成功率与汇总报告
+
+### 5.2 Markdown 大文档阅读工具
+
+当用户 prompt 超过 12000 字符时，框架自动启用三种文档阅读工具，让 Agent 按需查询完整文档内容，避免将超大 prompt 全部塞入 LLM 上下文导致 token 浪费和信息丢失。
+
+**工具一览：**
+
+| 工具名 | 功能 | 使用场景 |
+|-------|------|---------|
+| `Read Markdown Outline` | 提取并返回文档的标题大纲（层级、行号） | 第一步：了解文档整体结构 |
+| `Read File Section` | 按起止行号读取文档特定章节 | 第二步：根据大纲定位到目标章节后精确读取 |
+| `Requirement Document Search` | 按关键词在完整文档中搜索相关章节 | 需要查找特定概念/模块时 |
+
+**工作流程：**
+
+1. 完整 prompt 保存为 `full_prompt.md` 文件，位于当前运行目录下
+2. LLM 只会收到 prompt 的前 12000 字符 + 截断提示（告知完整文档路径和可用工具）
+3. Agent 在生成代码过程中，可随时调用上述工具查询文档中的任意章节或搜索特定关键词
+4. 对于子任务 prompt（已包含嵌入的参考章节），框架会智能保留任务描述部分，仅裁剪超长的参考内容部分
+
+**与多任务处理的协作：**
+
+在 `--multi-task` 模式下，`DocumentSearchTool` 的文件路径会指向原始完整文档路径（而非截断后的 prompt），确保每个子任务都能搜索到完整的参考文档内容。
+
+### 5.3 DeepSeek API 兼容
+
+当使用 DeepSeek 系列模型时，CrewAI 的 conversation memory 机制会因缺少 `reasoning_content` 字段导致 API 返回 400 错误。`DeepSeekReasoningInterceptor` 通过拦截所有发往 DeepSeek API 的 HTTP 请求，自动清理消息列表中的 `reasoning_content` 和 `<thought>` 标签，确保多轮对话兼容。
+
+说明：
+- 该拦截器通过 CrewAI 的 `BaseInterceptor` 钩子机制注册，对业务代码透明
+- 自动检测 `api_base` 中的 `deepseek` 标识来决定是否激活
+- 仅在内存配置启用时（`SPINALHDL_ENABLE_MEMORY=1` + 非 DeepSeek 模型）才走 CrewAI Memory 路径；DeepSeek 环境下自动禁用
 
 ## 6. 架构图
 
@@ -634,6 +713,30 @@ flowchart LR
 - `src/spinalhdl_enhance/tools/run_context_tool.py`
   - 暴露当前 run/session 的受控上下文工具
   - 供生成/验证 Agent 按需读取最近失败历史和产物预览
+
+- `src/spinalhdl_enhance/tools/document_reading_tools.py`
+  - `ReadMarkdownOutlineTool`：提取 Markdown 文档标题大纲（含层级和行号）
+  - `ReadFileSectionTool`：按起止行号精确读取文件章节
+  - 用于超长 prompt（>12000 字符）场景下的文档分段读取
+
+- `src/spinalhdl_enhance/tools/document_search_tool.py`
+  - `DocumentSearchTool`：在需求文档中按关键词搜索相关章节
+  - 支持 Markdown 标题分割和段落分割两种模式
+  - 与多任务处理协作时指向原始完整文档路径
+
+- `src/spinalhdl_enhance/deepseek_interceptor.py`
+  - `DeepSeekReasoningInterceptor`：HTTP 请求拦截器
+  - 自动清理 DeepSeek API 消息中的 `reasoning_content` 字段和 `<thought>` 标签
+  - 解决 CrewAI memory 与 DeepSeek 的兼容性问题
+
+- `src/spinalhdl_enhance/services/multi_task_service.py`
+  - 多任务拆分与编排服务（1044 行核心逻辑）
+  - `analyze_and_split_tasks()`：三级回退策略的智能任务拆分
+  - `build_subtask_prompt()`：子任务上下文注入与 prompt 构建
+  - `_enrich_task_with_context()`：双语 HDL 术语驱动的文档章节匹配
+  - `_structural_task_split()`：基于关键词和章节层级的启发式拆分
+  - `_direct_section_lookup()`：基于章节编号/标题的精确匹配
+  - `extract_expected_module_name()` / `is_explicit_passthrough_task()` 等辅助函数
 
 - `src/spinalhdl_enhance/utils/shared.py`
   - 统一工具模块，消除跨服务的代码重复
@@ -738,18 +841,25 @@ src/spinalhdl_enhance/
 ├── utils/
 │   ├── shared.py
 │   └── lint_rules.py
+├── tools/
+│   ├── context7_mcp_tool.py
+│   ├── document_reading_tools.py    # ReadMarkdownOutlineTool + ReadFileSectionTool
+│   ├── document_search_tool.py      # DocumentSearchTool
+│   └── run_context_tool.py
 ├── services/
 │   ├── design_session_service.py
 │   ├── full_pipeline_service.py
 │   ├── code_assist_service.py
 │   ├── lint_assist_service.py
-│   └── property_assist_service.py
+│   ├── property_assist_service.py
+│   └── multi_task_service.py        # 多任务拆分与编排
 ├── adapters/
 │   ├── lint_adapter.py
 │   ├── equivalence_adapter.py
 │   └── formal_adapter.py
 ├── crew.py
 ├── main.py
+├── deepseek_interceptor.py          # DeepSeek API reasoning_content 兼容
 └── web/
 ```
 
@@ -759,6 +869,11 @@ src/spinalhdl_enhance/
   - 兼容保留的底层 HDL 生成闭环
 - `services/`
   - 面向能力的应用服务层
+  - 新增 `multi_task_service.py`：多任务拆分、上下文注入、子任务编排
+- `tools/`
+  - Agent 可调用的工具集
+  - 新增 `document_reading_tools.py`：Markdown 大纲读取与章节定位
+  - 新增 `document_search_tool.py`：需求文档关键词搜索
 - `domain/`
   - 统一数据模型和 JSON 结构
 - `utils/`
@@ -767,6 +882,8 @@ src/spinalhdl_enhance/
   - 工具/引擎适配层，便于后续替换真实 formal/equivalence/lint 工具
 - `api/`
   - Web API request/response 编排入口
+- `deepseek_interceptor.py`
+  - DeepSeek API 兼容层：HTTP 请求拦截器
 
 ## 8. 输出目录说明
 
@@ -779,6 +896,7 @@ src/spinalhdl_enhance/
   - `pipeline_result.json`：完整结构化结果
   - `run_session.json`：Symphony 风格的 turn/session 快照
   - `generation_report.md`：报告
+- `multi_task_summary.json`：多任务执行汇总（success/failure breakdown、耗时、产物拼接）
 - `batch_summary.json`：批量执行摘要
 
 当前标准目录会进一步扩展为：
@@ -832,6 +950,11 @@ output/<run>/
 
 - `tests/unit/test_shared_utils.py`：13 个测试覆盖共享工具函数
 - `tests/unit/test_lint_rules.py`：9 个测试 + 13 个子测试覆盖规则分级体系
+- `tests/unit/test_multi_task_service.py`：5 个测试覆盖多任务拆分（章节匹配、结构拆分、passthrough 检测等）
+- `tests/unit/test_prompt_file_loading.py`：测试多种文件后缀的 prompt 加载
+- `tests/unit/test_verilog_fallback.py`：测试 Verilog 模式下的 fallback/placeholder 检测
+- `tests/integration/test_code_assist_service.py`：扩展覆盖多任务参数
+- `tests/integration/test_web_code_api.py`：扩展覆盖多任务 Web API
 
 运行命令：
 
@@ -839,8 +962,6 @@ output/<run>/
 PYTHONPATH=src .venv/bin/python -m compileall src tests
 PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -t . -p 'test_*.py' -v
 ```
-
-截至当前 README 更新时，仓库内自动化测试总数为 25 个，均已通过。
 
 ## 9. 常见问题
 
@@ -865,3 +986,20 @@ PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -t . -p 'test_*.py
 
 - `Memory Query Failed (Unified Memory / 404 page not found)`  
   说明当前模型网关不支持 CrewAI Memory 所需的 embedding 查询。对于 NVIDIA NIM OpenAI 兼容地址，建议设置 `SPINALHDL_ENABLE_MEMORY=0`，或切换到支持 embeddings 的提供方后再开启 memory。
+
+- 多任务模式拆分结果不符合预期  
+  框架使用三级回退策略自动拆分任务：
+  1. 首选 LLM 大纲式拆分（基于 Markdown 标题结构，最智能）
+  2. 回退到结构化启发式拆分（基于模块关键词和文档结构）
+  3. 最终回退为单任务模式
+  如果 LLM 拆分结果不理想，可检查 `SPINALHDL_TASK_SPLIT_TIMEOUT` 是否过短导致超时，或确认输入文档是否包含足够的 Markdown 标题层级（至少 3 个标题）。启发式拆分效果依赖于文档中是否存在明确的模块名称（如 ALU、FIFO、PC 等）和 Verilog module 声明。
+
+- 多任务模式下子任务 prompt 过长导致 LLM 调用失败  
+  框架已内置上下文裁剪机制：`build_subtask_prompt()` 会将注入的参考文档章节控制在 9000 字节以内，优先保留代码块。若仍超限，可考虑：
+  - 缩小输入文档中单个章节的规模
+  - 设置 `SPINAL_PROMPT_MAX_CHARS` 为更小的值
+
+- DeepSeek 模型返回 400 错误提示 `reasoning_content`  
+  DeepSeek API 要求多轮对话中保留 `reasoning_content` 字段，但 CrewAI 的 conversation memory 不会持久化该字段。框架已内置 `DeepSeekReasoningInterceptor` 自动清理该字段，通常无需手动干预。若仍有问题，可确认：
+  - `SPINALHDL_ENABLE_MEMORY=0`（DeepSeek 环境下建议关闭）
+  - 检查 API 网关或代理层是否额外修改了请求体中的 messages 结构
